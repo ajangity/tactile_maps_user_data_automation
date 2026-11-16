@@ -52,7 +52,7 @@ PATH_BREAK_JUMP = 140.0      # map px; a trail never draws a straight line acros
                              # big between frames (a hand reappearing elsewhere, or a tip
                              # mapped through a briefly-wrong crop) -- it starts a new stroke
 # Trail colours (BGR). Each hand has its own gradient, so the two hands can
-# be told apart; each runs light -> dark over that hand's time on the map.
+# be told apart; both run light -> dark on one global clock (draw_trails).
 TRAIL_GRADIENTS = {
     "Left": [(156, 214, 140),        # #8CD69C light green (start)
              (60, 150, 240),         # #F0963C orange
@@ -170,6 +170,7 @@ class FingerTracker:
         self.detector = create_hand_landmarker(model_path)
         self.tracks = []
         self.paths = {"Left": [], "Right": []}   # map points; None = a gap
+        self.path_times = {"Left": [], "Right": []}   # video ms of each point in paths (no gaps)
         self.session_log = []
 
     def update(self, frame, corners, frame_index, timestamp_ms, page_source=None, page_score=None):
@@ -188,6 +189,7 @@ class FingerTracker:
                         np.hypot(x - path[-1][0], y - path[-1][1]) > PATH_BREAK_JUMP:
                     path.append(None)
                 path.append((int(round(x)), int(round(y))))
+                self.path_times[tip["hand"]].append(timestamp_ms)
                 seen.add(tip["hand"])
         for hand, pts in self.paths.items():
             if hand not in seen and pts and pts[-1] is not None:
@@ -239,7 +241,16 @@ class FingerTracker:
         purple), with a green dot at its first point and a red dot at its
         last, lettered L / R -- on the map (H None) or on a
         video frame (H = this frame's map -> frame homography). hands picks
-        which trails to draw."""
+        which trails to draw.
+
+        Both gradients run on one global clock: a point's shade is how far
+        its time falls between the first and the last moment either hand
+        was on the map. Matching shades on the two trails = the same moment
+        (e.g. one hand anchored on a room while the other explored)."""
+        times = [t for hand_times in self.path_times.values() for t in hand_times]
+        if not times:
+            return
+        t0, span = min(times), max(max(times) - min(times), 1)
         ends = []
         for hand in ("Left", "Right"):
             if hand not in hands:
@@ -250,7 +261,8 @@ class FingerTracker:
             drawn = [p for p in pts if p is not None]
             if not drawn:
                 continue
-            colors = trail_colors(len(drawn), TRAIL_GRADIENTS[hand])
+            clock = (np.float32(self.path_times[hand]) - t0) / span
+            colors = trail_colors(clock, TRAIL_GRADIENTS[hand])
             prev, i = None, 0
             for p in pts:
                 if p is not None:
@@ -271,11 +283,12 @@ class FingerTracker:
         self.detector.close()
 
 
-def trail_colors(n, gradient):
-    """n BGR colours along gradient (a list of BGR stops), blended in Lab so
-    the in-between colours stay clean instead of going muddy."""
+def trail_colors(clock, gradient):
+    """One BGR colour per clock value (0 = start of the gradient, 1 = end)
+    along gradient (a list of BGR stops), blended in Lab so the in-between
+    colours stay clean instead of going muddy."""
     stops = cv2.cvtColor(np.uint8([gradient]), cv2.COLOR_BGR2LAB)[0].astype(np.float32)
-    t = np.linspace(0, len(stops) - 1, max(n, 1))
+    t = np.clip(np.asarray(clock, np.float32), 0, 1) * (len(stops) - 1)
     k = np.minimum(t.astype(int), len(stops) - 2)
     f = (t - k)[:, None]
     lab = stops[k] * (1 - f) + stops[k + 1] * f
